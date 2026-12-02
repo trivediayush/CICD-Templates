@@ -1,0 +1,16 @@
+# Minimal example workflow: how to check out the repo inside a job.
+# Not part of the pipeline — kept as a reference snippet you can copy from.
+name: checkout workflow
+
+on:
+  workflow_dispatch:                    # manual trigger only — Actions tab → "Run workflow"
+
+permissions:
+  contents: read                        # checkout needs nothing more
+
+jobs:
+  checkout:
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout code
+        uses: actions/checkout@v7       # pulls the repo into $GITHUB_WORKSPACE for later steps

@@ -1,0 +1,183 @@
+# Stage: lint/static analysis (per language), SCA dependency scanning, coverage upload.
+# Reusable — called by ci.yml. Unit tests live in their own unit-test.yml.
+name: code quality checking
+
+on:
+  workflow_call:                        # reusable — invoked by ci.yml
+
+permissions:
+  contents: read                        # checkout
+  code-quality: write                   # required by actions/upload-code-coverage
+
+jobs:
+
+  # Static Application Security Testing (SAST) is a white-box testing methodology in the DevSecOps pipeline that analyzes application source code, bytecode, or binaries without executing the program.
+
+  # Shift Left in DevSecOps is a strategic philosophy and workflow approach that moves security activities earlier in the software development lifecycle (SDLC).  Instead of treating security as a final gate before release, this approach integrates security checks—such as SAST, SCA (Software Composition Analysis), and IaC scanning—into the planning, coding, and continuous integration (CI) phases. 
+
+  sast:                                 
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up nodejs             
+        uses: actions/setup-node@v7     # using offial node js package provided by github actions.
+        with:
+          node-version: '20'            # specifing the version we needed.
+          cache: 'npm'                  # cache value is the package-manager name, not `true`
+
+      - name: Install packages
+        run: npm install                # template-friendly; switch to `npm ci` once you commit a lockfile
+
+      - name: Run JS linters
+        run: |                          # one step = one `run:` — two `run:` keys is invalid YAML
+          npm run lint                  # expects a "lint" script in package.json
+          npm run format:check          # expects a "format:check" script in package.json
+
+      - name: Install GO-lang
+        uses: actions/setup-go@v7       # dont make typo, typo meant "action not found"
+        with:
+          go-version: '1.23'
+          cache: true                   # setup-go's cache flag IS a boolean
+
+      - name: Run Go formatter check
+        run: test -z "$(gofmt -l .)"    # fails if any file is unformatted (`go fmt .` would edit silently)
+
+      - name: Run Go vet
+        run: go vet ./...               # `./...` = every package (`go vet .` = root only)
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        working-directory: ./python     # step-level key — `working-directory` cannot sit under `with:`
+        run: pip install -r requirements.txt flake8 black ruff   # linters must also be installed
+
+      - name: Run Python linters
+        working-directory: ./python     # adjust to your repo layout
+        run: |
+          flake8 .                      # dont use `flake8 check  .` — flake8 has no `check` subcommand
+          black --check .               # `--check` verifies without writing (not `black check`)
+          ruff check .                  # dont do `ruff .` — needs the `check` subcommand
+
+  sca:
+    runs-on: ubuntu-latest              # dont do `ubuntu latest` — runner labels need the hyphen
+    steps:
+      - uses: actions/checkout@v7
+
+      # SCA stands for - Software Composition Analysis (SCA) is a security testing practice in the DevSecOps pipeline that identifies, assesses, and manages risks associated with third-party and open-source components within an application.
+
+      - name: SCA for nodejs (snyk)     
+        uses: snyk/actions/node@master  # dont do `synk` — org is `snyk`
+        continue-on-error: true         # report findings but don't block the pipeline
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+      - name: SCA for golang (snyk)
+        uses: snyk/actions/golang@master
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          args: --severity-threshold=high   # was `--severity-thresold` (typo — silently ignored)
+
+      - name: SCA for python (snyk)
+        uses: snyk/actions/python@master    # was `pyton` (typo)
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+      # Alternative SCA tools — uncomment whichever your org already pays for:
+      # - name: Contrast SCA Action for node
+      #   uses: Contrast-Security-OSS/contrast-sca-action@v1
+      #   with:
+      #     apiKey: ${{ secrets.CONTRAST_API_KEY }}
+      #     orgId: ${{ secrets.CONTRAST_ORGANIZATION_ID }}
+      #     authHeader: ${{ secrets.CONTRAST_AUTH_HEADER }}
+      #     apiUrl: ${{ secrets.CONTRAST_API_URL }}
+      #     filePath: mypath/to/config/files
+      #     severity: medium
+      #     fail: true
+
+      # - name: Run Veracode SCA for node
+      #   id: veracode-sca
+      #   env:
+      #     SRCCLR_API_TOKEN: ${{ secrets.SRCCLR_API_TOKEN }}
+      #   uses: veracode/veracode-sca@v2
+      #   with:
+      #     github_token: ${{ secrets.GITHUB_TOKEN }}
+      #     create-issues: true
+      #     quick: true.
+
+      # Code coverage in a DevSecOps pipeline is a quantitative metric that measures the percentage of source code executed by automated test suites, serving as an enforceable signal of test completeness and code quality.  It identifies untested code paths, reduces technical debt, and provides confidence that changes are safe to deploy by highlighting areas that may contain hidden defects or vulnerabilities.
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up nodejs
+        uses: actions/setup-node@v7     # toolchain must be installed in this job's runner
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - run: npm ci                     # requires a committed package-lock.json
+
+      - name: JS coverage (jest)
+        run: npm test -- --coverage --coverageReporters=json-summary --coverageReporters=lcov
+
+      # Option A: GitHub native coverage (needs the `code-quality: write` permission above)
+      - name: Upload coverage
+        uses: actions/upload-code-coverage@v1
+        with:
+          file: coverage/lcov.info      # report file produced by the test run
+          language: JavaScript
+          label: code-coverage/jest     # label keeps multiple uploads from overwriting each other
+
+      # Option B: third-party coverage dashboard (needs a CODECOV_TOKEN secret)
+      - name: Upload to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: ./coverage/lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod       # read the Go version straight from the module file
+
+      - name: Go coverage
+        run: go test -v -race -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: convert and upload coverage
+        run: |
+          go install github.com/boumenot/gocover-cobertura@latest   # converter is not preinstalled
+          go tool cover -func=coverage.out                          # prints per-function coverage to the log
+          gocover-cobertura < coverage.out > coverage.xml           # cobertura XML for the upload step
+
+      - uses: actions/upload-code-coverage@v1
+        with:
+          file: coverage.xml            # was `coverage.yml` — the step above writes coverage.xml
+          language: Go
+          label: code-coverage/go
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Python coverage
+        working-directory: ./python
+        run: |
+          pip install -r requirements.txt pytest pytest-cov   # pytest-cov enables the --cov flags
+          pytest --cov=src --cov-report=xml                   # writes coverage.xml
+
+      - uses: actions/upload-code-coverage@v1
+        with:
+          file: python/coverage.xml     # `uses:` steps ignore working-directory — paths are from repo root
+          language: Python
+          label: code-coverage/pytest

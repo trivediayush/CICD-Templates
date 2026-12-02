@@ -1,0 +1,53 @@
+# Stage: unit tests for every language in the repo.
+# Reusable — called by ci.yml. (Was an empty stub; the job moved here from code-quality.yml.)
+name: unit test workflows
+
+on:
+  workflow_call:                        # reusable — invoked by ci.yml
+
+permissions:
+  contents: read
+
+jobs:
+  unit-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15                 # kill hung test suites instead of burning runner minutes
+    strategy:
+      fail-fast: false                  # finish all matrix legs even if one fails → full failure list
+      matrix:
+        node-version: [20, 22]          # active LTS lines (21 is EOL)
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: unit test for nodejs
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}   # leg runs once per matrix value
+          cache: npm                                 # cache npm deps keyed on the lockfile
+
+      - run: npm ci                     # needs a committed package-lock.json
+      - run: npm test
+
+      - name: unit test for golang
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod       # version comes from the module file — never drifts
+
+      - name: install dependencies
+        run: go mod download            # was `go get .` — `go mod download` just fetches module deps
+
+      - name: run tests
+        run: go test -v ./...           # `./...` = all packages (was `./` = root package only)
+
+      - name: unit test for python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: install dependencies
+        working-directory: ./python     # adjust to your repo layout
+        run: pip install -r requirements.txt pytest   # was `npm run -r` — npm can't install python deps
+
+      - name: run tests
+        working-directory: ./python
+        run: pytest

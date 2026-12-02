@@ -1,0 +1,79 @@
+# Stage: IaC security — fmt/validate terraform, tflint, checkov, trivy config scan.
+# Runs standalone on PRs touching IaC files AND can be called as a reusable workflow.
+name: IaaC security
+
+on:
+  pull_request:                         # standalone trigger: only when IaC files change
+    paths:
+      - '**/*.tf'                       # terraform files
+      - '**/*.tfvars'                   # terraform variable files
+      - '**/*.tf.json'                  # JSON-form terraform
+      - '**/*.yml'                      # CloudFormation / k8s manifests (also matches workflows dir — broad on purpose)
+      - '**/*.yaml'
+  workflow_call:                        # reusable — ci.yml (or any caller) can invoke it too
+
+permissions:
+  contents: read                        # checkout
+  security-events: write                # required to upload SARIF results to Code Scanning
+
+jobs:
+  validate:
+    name: terraform fmt + validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4   # installs the terraform CLI
+      - name: checking format
+        run: terraform fmt -check -recursive # -check = fail if files aren't `terraform fmt`-clean
+      - name: validating the scripts
+        run: |
+          terraform init -backend=false  # init needed before validate; -backend=false skips remote state auth
+          terraform validate             # syntax/reference validation only — needs no cloud credentials
+
+  tflint:
+    name: linting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: terraform-linters/setup-tflint@v6   # installs tflint
+      # - run: tflint --init            # uncomment if you add plugin rules in .tflint.hcl
+      - run: tflint --recursive         # lint every dir containing .tf files
+
+  checkov:
+    name: checkov
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: run checkov
+        uses: bridgecrewio/checkov-action@v12   # repo is checkov-action (was `checkov-actions`)
+        with:
+          directory: .                  # scan the whole repo
+          framework: terraform,cloudformation,docker,helm,kubernetes   # IaC types to check
+          output_format: cli,sarif      # cli = readable log; sarif = Code Scanning upload
+          output_file_path: console,checkov_results.sarif   # output paths pair positionally with formats
+          soft_fail: false              # findings fail the job → blocks the PR
+          # hard_fail_on: HIGH,CRITICAL # optional: block only on high+ severity instead of everything
+      - name: Upload SARIF
+        if: always()                    # upload findings even when checkov failed the job
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: checkov_results.sarif   # was `sarif_false` (typo) + name must match output_file_path
+
+  trivy:
+    name: trivy iac scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Trivy IaC Scan
+        uses: aquasecurity/trivy-action@v0.36.0   # pinned — was floating @master
+        with:
+          scan-type: 'config'           # config = IaC misconfiguration scan (tf/cfn/k8s/dockerfile)
+          scan-ref: './infrastructure'  # point at your IaC dir; use '.' to scan everything
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'HIGH,CRITICAL'
+      - name: Upload Sarif
+        if: always()
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: 'trivy-results.sarif'   # input is `sarif_file` (was `sarif-file`)

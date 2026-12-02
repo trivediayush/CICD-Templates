@@ -1,0 +1,41 @@
+# Stage: SonarQube SAST scan + quality-gate enforcement.
+# Reusable — called by ci.yml. Needs a sonar-project.properties file (or equivalent config) in the repo.
+name: Sonarqube and quality gate
+
+on:
+  workflow_call:                        # reusable — invoked by ci.yml
+
+permissions:
+  contents: read                        # checkout
+  pull-requests: read                   # lets the scan read/decorate PR metadata
+
+jobs:
+  sonarqube:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7       # was missing entirely — the scanner needs the source code
+        with:
+          fetch-depth: 0                # full history → better blame info + accurate "new code" analysis
+
+      - name: cache sonarqube packages
+        uses: actions/cache@v6          # caches the scanner's downloaded analyzers
+        with:
+          path: ~/.sonar/cache          # dir the sonar scanner uses
+          key: ${{ runner.os }}-sonar   # cache key; bump the suffix to bust the cache
+          restore-keys: ${{ runner.os }}-sonar-   # prefix fallback when the exact key misses
+
+      - name: Sonarqube Scan
+        uses: SonarSource/sonarqube-scan-action@v8   # official scanner (works for server + SonarQube Cloud)
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}        # auth token from your SonarQube instance
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}  # e.g. https://sonarcloud.io or your server URL
+
+      - name: Sonarqube Quality Gate
+        uses: SonarSource/sonarqube-quality-gate-action@v1   # latest major is v1 (was @v4 — doesn't exist)
+        timeout-minutes: 5              # give up if the server takes too long to report the gate
+        with:
+          pollingTimeoutSec: 300        # was `pullingTimeoutSec` — max seconds to poll the gate result
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        # gate output is PASSED/WARN/FAILED; a FAILED gate fails this step → blocks the pipeline

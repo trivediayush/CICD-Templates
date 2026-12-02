@@ -1,0 +1,177 @@
+# Stage: scan the filesystem, build a Docker image per language, then scan/sign/attest
+# the pushed images. Reusable workflow — called by ci.yml with inputs.push-images.
+name: build and scan the image along with scanning the fs
+
+on:
+  workflow_call:                        # reusable workflow — runs only when a caller invokes it
+    inputs:
+      push-images:                      # caller decides if images go to the registry (false on PRs)
+        type: boolean
+        required: false
+        default: false
+
+permissions:                            # least-privilege GITHUB_TOKEN for every job below
+  contents: read                        # checkout the repo
+  security-events: write                # upload SARIF to GitHub Code Scanning
+  id-token: write                       # OIDC token → cosign keyless signing + attestations
+  attestations: write                   # publish attestations via the GitHub API
+  packages: write                       # push images to ghcr.io
+
+jobs:
+  file-scan:
+    name: file system scanning
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7       # pull the repo so trivy/syft can scan the working tree
+
+      - name: scan the file system
+        uses: aquasecurity/trivy-action@v0.36.0   # trivy scanner (pinned — was floating @master)
+        with:
+          scan-type: 'fs'               # fs = scan files/dirs (deps, misconfigs, secrets), not an image
+          scan-ref: '.'                 # scan the checked-out repo root
+          format: 'sarif'               # SARIF format so findings land in Code Scanning
+          output: 'trivy-fs.sarif'      # file the report is written to
+          severity: 'CRITICAL,HIGH'     # only report these severities
+          ignore-unfixed: true          # skip vulns that have no published fix
+          exit-code: '1'                # fail the step on findings → blocks the PR
+          cache-dir: ~/.cache/trivy     # reuse the vulnerability DB between steps
+
+      - name: upload to sarif
+        if: always()                    # upload findings even when trivy failed the step above
+        uses: github/codeql-action/upload-sarif@v4   # pushes .sarif into Security → Code Scanning
+        with:
+          sarif_file: 'trivy-fs.sarif'  # must match trivy's `output` path
+
+      - name: Generate Source SBOM (syft)
+        uses: anchore/sbom-action@v0.24.3   # syft SBOM generator (pinned — was @v0)
+        with:
+          path: .                       # what to inventory: the repo source here
+          format: cyclonedx-json        # SBOM standard + serialization
+          output-file: sbom-source.cdx.json   # resulting file name
+          dependency-snapshot: true     # also submit deps to the GitHub Dependency Graph
+
+      - name: upload source sbom artifacts
+        uses: actions/upload-artifact@v7    # store the SBOM as a run artifact
+        with:
+          name: sbom-source             # artifact label in the Actions UI
+          path: sbom-source.cdx.json    # file to upload
+
+  build:
+    name: image building ${{ matrix.lang }}
+    runs-on: ubuntu-latest
+    needs: file-scan                    # don't build if the filesystem scan failed
+    strategy:
+      matrix:
+        include:                        # one leg per language; extend to add more
+          - lang: python                # label used in job names and file names
+            context: python             # docker build context dir (adjust to your layout)
+            dockerfile: python/Dockerfile
+            image: ghcr.io/${{ github.repository_owner }}/python-app   # registry path
+          - lang: go
+            context: go
+            dockerfile: go/Dockerfile
+            image: ghcr.io/${{ github.repository_owner }}/go-app
+          - lang: node                  # was `name:` — key must be `lang` like the other legs
+            context: node
+            dockerfile: node/Dockerfile
+            image: ghcr.io/${{ github.repository_owner }}/node-app
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: setup qemu for multi platform
+        uses: docker/setup-qemu-action@v4    # CPU emulation so arm64 images can build on x64
+
+      - name: setup docker buildx
+        uses: docker/setup-buildx-action@v4  # creates the buildx builder used by build-push-action
+
+      - name: login to registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}          # user who triggered the run — NOT a secret (was secrets.actor)
+          password: ${{ secrets.GITHUB_TOKEN }}  # auto-provided; scoped by `permissions:` above
+
+      - name: build and push image
+        id: build                              # id lets later steps read `steps.build.outputs.digest`
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ inputs.push-images && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          # multi-arch only when pushing — `load` cannot hold multi-platform images
+          push: ${{ inputs.push-images }}      # push to ghcr only when the caller allows it
+          load: ${{ !inputs.push-images }}     # PRs build into the local daemon just to prove it compiles
+          tags: |
+            ${{ matrix.image }}:${{ github.sha }}
+            ${{ matrix.image }}:latest
+          cache-from: type=gha                 # read layer cache from the Actions cache
+          cache-to: type=gha,mode=max          # write every layer back to the cache
+          sbom: ${{ inputs.push-images }}      # build-time SBOM attached to the image
+          provenance: ${{ inputs.push-images }}# SLSA provenance attestation (needs a pushed image)
+
+      - name: install cosign
+        if: inputs.push-images
+        uses: sigstore/cosign-installer@v4     # installs the cosign CLI — `cosign-action` does not exist
+
+      - name: sign image with cosign
+        if: inputs.push-images
+        run: cosign sign --yes ${{ matrix.image }}@${{ steps.build.outputs.digest }}
+        # keyless signing via the OIDC token; sign the immutable digest, never a mutable tag
+        # (was `sigstore/cosign-action` with `${{ matrix.image }}:${{ matrix.image }}` — both wrong)
+
+      - name: generate sbom of image
+        if: inputs.push-images
+        uses: anchore/sbom-action@v0.24.3
+        with:
+          image: ${{ matrix.image }}:${{ github.sha }}   # SBOM of the pushed image itself
+          format: cyclonedx-json
+          output-file: sbom-${{ matrix.lang }}.cdx.json
+          upload-artifacts: true         # keep the SBOM as a run artifact too
+          upload-release-assets: true    # was `uploard-release-assets` (typo); attaches SBOM to releases
+
+      - name: Attest sbom
+        if: inputs.push-images
+        uses: actions/attest-sbom@v4
+        with:
+          subject-name: ${{ matrix.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}   # moved here from image-scan: the digest
+          sbom-path: sbom-${{ matrix.lang }}.cdx.json         # only exists inside the build job
+          push-to-registry: true         # also store the attestation next to the image in ghcr
+
+  image-scan:
+    name: trivy image scan ${{ matrix.lang }}
+    runs-on: ubuntu-latest
+    needs: build
+    if: inputs.push-images               # the image only exists in the registry when it was pushed
+    strategy:
+      matrix:
+        include:
+          - lang: python
+            image: ghcr.io/${{ github.repository_owner }}/python-app
+          - lang: go
+            image: ghcr.io/${{ github.repository_owner }}/go-app
+          - lang: node                   # was `name:` — key must be `lang`
+            image: ghcr.io/${{ github.repository_owner }}/node-app
+
+    steps:
+      - name: scan image
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}           # auth so trivy can pull private ghcr images
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ${{ matrix.image }}:${{ github.sha }}   # scan the exact pushed tag
+          format: 'sarif'
+          output: 'trivy-image-${{ matrix.lang }}.sarif'
+          severity: 'CRITICAL,HIGH'
+          ignore-unfixed: true
+          exit-code: '1'
+          vuln-type: 'os,library'        # OS packages + language dependencies
+          cache-dir: ~/.cache/trivy
+
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: 'trivy-image-${{ matrix.lang }}.sarif'

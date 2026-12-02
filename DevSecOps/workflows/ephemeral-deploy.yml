@@ -1,0 +1,101 @@
+# Stage: deploy to a staging/ephemeral environment.
+# Reusable — called by ci.yml only on non-PR events.
+# (File renamed from emphemeral-deploy.yml — typo fix.)
+name: deploy to ephemeral environment
+
+on:
+  workflow_call:
+    inputs:
+      deploy_go:
+        description: "deploy Go services"
+        type: boolean
+        default: true
+      deploy_python:
+        description: "deploy Python Services"
+        type: boolean
+        default: true
+      deploy_node:
+        description: "deploy Node Services"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  # ephemeral-deploy:
+  #   name: deploy to staging
+  #   runs-on: ubuntu-latest
+  #   environment: 
+  #     name: staging
+  #     url: ${{ vars.staging_url }}
+  #   concurrency:
+  #     group: deploy-to-staging
+  #     cancel-in-progress: false
+
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: actions/setup-go@v5
+  #       with:
+  #         go-version: '1.22'
+  #     - run: go build -o my-go-app
+  #     - name: Deploy via SSH
+  #       uses: appleboy/ssh-action@v1
+  #       with:
+  #         host: ${{ secrets.STAGING_HOST }}
+  #         username: ${{ secrets.STAGING_USER }}
+  #         key: ${{ secrets.STAGING_SSH_KEY }}
+  #         script: |
+  #           sudo systemctl stop go-service
+  #           cp my-go-app /usr/local/bin/
+  #           sudo systemctl start go-service
+  setup_k8s:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: configure k8s
+        run: |
+          mkdir -p $HOME/.kube
+          echo "${{ secrets.KUBECONGI_STAGING }}" | bas64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+  deploy_services:
+    needs: setup_k8s
+    if: github.event.inputs.deploy_go == 'true'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Get Go image Tag
+        run: echo "TAG=go-latest" >> $GITHUB_ENV
+
+      - name: Update Deployment
+        run: |
+          kubectl set image deployment/go-app \
+            go-container=ghcr.io/${{ github.repository }}/go:${{ env.TAG }} \
+              -n staging
+          kubectl rollout status deployment/node-app -n staging --timeout=300s
+
+      - name: Get Node image tag
+        run: echo "TAG=node-latest" >> $GITHUB_ENV
+
+      - name: Update Deployment
+        run: |
+          kubectl set image deployment/node-app \
+            node-container=ghcr.io/${{ github.repository }}/node:${{ env.TAG }} \
+             -n staging
+          kubectl rollout status deployment/node-app -n staging --timeout=300s
+
+
+      - name: Get Python image tag
+        run: echo "TAG=python-latest" >> $GITHUB_ENV
+        
+      - name: Update Deployment
+        run: |
+          kubectl set image deployment/python-app \
+            python-container=ghcr.io/${{ github.repository }}/node${{ env.TAG }} \
+              -n staging.
+          kubectl rollout status deployment/python-app -n staging --timeout=300s
+
+
+      

@@ -1,0 +1,24 @@
+name: dast testing
+
+on:
+    workflow_call:
+
+permissions:
+    contents: read
+    packages: write
+
+jobs:
+    dast-testing:
+        # needs: [deploy_go, deploy_node, deploy_python]
+        name: testing dast
+        runs-on: ubuntu-latest
+        environment: staging
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: ZAP Baseline testing for GO
+              uses: zaproxy/action-baseline@v0.15.0
+              with:
+                target: 'https://staging-go.domain.com'
+                rules_form

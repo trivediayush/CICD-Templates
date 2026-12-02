@@ -1,0 +1,94 @@
+# Stage: smoke + integration testing — TODO, intentionally a stub for now.
+# Will hold: curl health checks, Newman/Postman collections, pytest API tests, OWASP ZAP DAST.
+# Keeping this file a valid workflow so the repo shows no "invalid workflow" error in Actions.
+name: smoke and integration testing
+
+on:
+  workflow_call:                        # reusable — wire it into ci.yml once implemented
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-tests:
+    # needs: [deploy-go, deploy-python, deploy-node]
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 5
+    steps:
+      - name: Configure kubectl
+        run: |
+          mkdir -p $HOME/.kube
+          echo "${{ secrets.KUBECONFIG_STAGING }}" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: wait for rollouts to settle
+        run: |
+          kubectl rollout status deployment/go-app -n staging --timeout=120s
+          kubectl rollout status deployment/python-app -n staging --timeout=120s
+          kubectl rollout status deployment/node-app -n staging --timeout=120s
+
+      - name: In-Cluster smoke test
+        id: smoke
+        run: |
+          kubectl run smoke-${GITHUB_RUN_ID} \
+          --image=curlimage/curl:8.7.1 \
+          --restart=Never \
+          --rm \
+          --attach \
+          -n staging \
+          -- sh -c '
+              set -e
+              # GO service
+              STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+                http://go-app.staging.svc.cluster.local:8080/healthz)
+              echo "Go healthz: $STATUS"
+              [ "$STATUS" = "200" ] || exit 1
+
+
+              # Python Service
+              STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+                http://python-app.staging.svc.cluster.local:5000/health)
+              echo "Python health: $STATUS"
+              [ "$STATUS" = "200" ] || exit 1
+
+              #Node Service
+              STATUS=$(curl -s -o /dev/null -w "%{https_code}" \
+                http://node-app.staging.svc.cluster.local:3000/health)
+              echo "Node healthz: $STATUS"
+              [ "$STATUS" = "200" ] || exit 1
+
+              echo "All smoke tests passed"
+          '
+
+      - name: External smoke testing (via ingress)
+        run: |
+          for i in {1..5}; do
+            GO=$(curl -sf -o /dev/null -W "%{http_code}" --max-time 10 \
+              https://staging-go.domain.com/healthz)
+            PY=$(curl -sf -o /dev/null -w "%{http_code} --max-time 10 \
+              https://staging-python.domain.com/health")
+            ND=$(curl -sf -o /dev/null -w "%{http_code} --max-time 10 \
+              https://staging-node.domain.com/healthz")
+            
+            if ["$GO" = "200" ] && [ "PY" = "200" ] && [ "ND" = "200" ]; then 
+              echo "ALL external checks are passed"
+              exit 0
+            fi
+            echo "Attempt $i: GO=$GO Python=$PY Node=$ND -- retrying in 10s"
+            sleep 10
+          done
+          echo "External smoke tests failed after 5 Attempts"
+          exit 1
+
+      - name: Rollback for failure
+        if: failure()
+        run: |
+          echo "::error::Smoke tests failed -- roll back for all services"
+          kubectl rollout undo deployment/go-app -n satging
+          kubectl rollout undo deployment/python-app -n satging
+          kubectl rollout undo deployment/node-app -n satging
+          kubectl rollout status deployment/go-app -n satging --timeout=120s
+          kubectl rollout status deployment/python-app -n satging --timeout=120s
+          kubectl rollout status deployment/node-app -n satging --timeout=120s
+          
