@@ -1,6 +1,0 @@
-name: unit test workflows
-
-on:
-    workflow_dispatch
-
-
